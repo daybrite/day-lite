@@ -10,6 +10,10 @@
 //! both crates compiles one SQLite, and the engine features the app picks on day-persistence
 //! (`system`, `cipher`) govern miniapp storage too. Journal mode stays SQLite's default, as it
 //! always was for these files.
+//!
+//! A miniapp's SQL is not the host's, so every connection opens [`Sqlite::untrusted`]: the
+//! script reaches its own file and nothing else (no `ATTACH` of another app's database or the
+//! host's, no `VACUUM INTO` an arbitrary path), and cannot corrupt the schema.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -75,8 +79,13 @@ impl Db {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(err)?;
         }
-        let conn: Box<dyn SqliteConnection> =
-            Box::new(Sqlite::at(path).wal(false).open().map_err(err)?);
+        let conn: Box<dyn SqliteConnection> = Box::new(
+            Sqlite::at(path)
+                .wal(false)
+                .untrusted()
+                .open()
+                .map_err(err)?,
+        );
         Ok(Db(Rc::new(RefCell::new(conn))))
     }
 
@@ -85,11 +94,14 @@ impl Db {
     /// # Errors
     /// Returns the storage error when the database cannot be opened.
     pub fn memory() -> Result<Db, DbError> {
-        let conn: Box<dyn SqliteConnection> = Box::new(Sqlite::memory().open().map_err(err)?);
+        let conn: Box<dyn SqliteConnection> =
+            Box::new(Sqlite::memory().untrusted().open().map_err(err)?);
         Ok(Db(Rc::new(RefCell::new(conn))))
     }
 
-    /// Apply the tail of an append-only migration history (docs/lite.md §7.1).
+    /// Apply the tail of an append-only migration history (docs/lite.md §7.1). Each step runs
+    /// in one transaction with its hash record and `user_version`, so a step that fails partway
+    /// (or a crash mid-step) leaves no trace and runs whole on the next launch.
     ///
     /// # Errors
     /// Returns the storage error of the first step that fails.
@@ -136,15 +148,14 @@ impl Db {
             }
         }
         for (i, step) in steps.iter().enumerate().skip(applied as usize) {
-            conn.execute_batch(step)
-                .map_err(|e| DbError(format!("migration {i}: {e}")))?;
-            conn.execute(
-                "insert into _day_lite_migrations (step, hash) values (?1, ?2)",
-                &[Value::Int(i as i64), Value::Text(content_hash(step))],
-            )
-            .map_err(err)?;
-            conn.execute(&format!("pragma user_version = {}", i + 1), &[])
-                .map_err(err)?;
+            conn.begin().map_err(err)?;
+            if let Err(e) = apply_step(conn.as_mut(), i, step) {
+                // The step's own error is the one to report; a failed rollback closes nothing
+                // the next launch cannot recover, since nothing committed.
+                let _ = conn.rollback();
+                return Err(e);
+            }
+            conn.commit().map_err(err)?;
         }
         Ok(steps.len() as u64)
     }
@@ -187,6 +198,21 @@ impl Db {
     }
 }
 
+/// One migration step, its hash record and the `user_version` it leads to, inside the caller's
+/// transaction.
+fn apply_step(conn: &mut dyn SqliteConnection, i: usize, step: &str) -> Result<(), DbError> {
+    conn.execute_batch(step)
+        .map_err(|e| DbError(format!("migration {i}: {e}")))?;
+    conn.execute(
+        "insert into _day_lite_migrations (step, hash) values (?1, ?2)",
+        &[Value::Int(i as i64), Value::Text(content_hash(step))],
+    )
+    .map_err(err)?;
+    conn.execute(&format!("pragma user_version = {}", i + 1), &[])
+        .map_err(err)?;
+    Ok(())
+}
+
 fn content_hash(s: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.bytes() {
@@ -218,6 +244,41 @@ mod tests {
         assert!(db.migrate(&edited).is_err());
         // Shrinking history is refused.
         assert!(db.migrate(&m1).is_err());
+    }
+
+    #[test]
+    fn a_failed_step_leaves_no_trace_and_reruns_whole() {
+        let db = Db::memory().unwrap();
+        // The second statement fails after the first succeeded.
+        let broken = vec!["create table a (x integer); create table a (x integer);".to_string()];
+        assert!(db.migrate(&broken).is_err());
+        assert!(
+            db.query("select name from sqlite_master where name = 'a'", &[])
+                .unwrap()
+                .is_empty(),
+            "the step's first statement rolled back with it"
+        );
+        let fixed = vec!["create table a (x integer);".to_string()];
+        assert_eq!(
+            db.migrate(&fixed).unwrap(),
+            1,
+            "the step runs whole once fixed"
+        );
+    }
+
+    #[test]
+    fn miniapp_sql_cannot_reach_other_files() {
+        let dir = std::env::temp_dir().join(format!("day-lite-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(dir.join("app.sqlite")).unwrap();
+        let other = dir.join("other.sqlite");
+        let attach = format!("attach '{}' as other", other.display());
+        assert!(db.exec(&attach, &[]).is_err(), "ATTACH is refused");
+        assert!(db.migrate(&[attach]).is_err(), "inside a migration too");
+        let vacuum = format!("vacuum into '{}'", dir.join("copy.sqlite").display());
+        assert!(db.exec(&vacuum, &[]).is_err(), "VACUUM INTO is refused");
+        assert!(!other.exists() && !dir.join("copy.sqlite").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

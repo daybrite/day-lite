@@ -244,7 +244,11 @@ each carry `en`, `fr`, `ar`, and `zh-CN` catalogs.
 `db.migrate(migrations: string[])` is the schema contract: an append-only array of DDL
 scripts. Position *n* runs exactly once, tracked in sqlite's `user_version` pragma; on
 launch the app calls `migrate` with its full history and day-lite applies the tail. Editing
-history instead of appending is an error (a recorded hash per step catches it). The engine is
+history instead of appending is an error (a recorded hash per step catches it). Each step runs
+in one transaction with its record, so a step that fails partway leaves nothing behind and runs
+whole on the next launch; a step therefore must not open or commit a transaction itself. The
+connection is confined to the app's own file: `ATTACH` and `VACUUM INTO` are refused, and
+defensive mode keeps a script from corrupting the schema. The engine is
 day-persistence's driver (day's [docs/persistence.md](https://github.com/daybrite/day/blob/main/docs/persistence.md)), so a superapp carrying both
 crates compiles one SQLite, and the engine features it picks on day-persistence (`system`,
 `cipher`) govern miniapp storage too.
